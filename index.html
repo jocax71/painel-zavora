@@ -7,6 +7,7 @@
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%229%22 fill=%22%23e11d48%22/%3E%3Ctext x=%2216%22 y=%2222%22 font-family=%22sans-serif%22 font-weight=%22600%22 font-size=%2217%22 fill=%22%23fff%22 text-anchor=%22middle%22%3EZ%3C/text%3E%3C/svg%3E">
 <style>body{margin:0}img{max-width:100%}:root{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}</style>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.4/dist/umd/supabase.js"></script>
 <title>Painel Zavora</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -527,6 +528,7 @@ textarea.input{height:auto;min-height:72px;padding:10px 12px;resize:vertical}
 <script>
 (() => {
 "use strict";
+const SUPABASE = {"url": "https://jgsgbxxrylbuaxwqlkpb.supabase.co", "key": "sb_publishable_qfoSOTPkQidbdYYYH0fWjw_AAYfb9yk"};
 /* ---------------- utils ---------------- */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -650,6 +652,7 @@ const LKEY = "zavora-painel-v1";
 const Store = {
   mode: "boot", db: null,
   async init() {
+    if (SUPABASE.url && SUPABASE.key && window.supabase && window.supabase.createClient) { this.mode = "supabase"; return this.initSupabase(); }
     let db = null;
     try { if (window.claude && typeof window.claude.use === "function") db = await window.claude.use("db"); } catch { db = null; }
     if (db) { this.mode = "db"; this.db = db; this.subscribe(); }
@@ -662,7 +665,32 @@ const Store = {
     setSync("local", "Salvo neste navegador");
     markReady();
   },
-  saveLocal() { ls.set(LKEY, {accounts:S.accounts, products:S.products, sales:S.sales, settings:S.settings}); },
+  async initSupabase() {
+    this.sb = window.supabase.createClient(SUPABASE.url, SUPABASE.key, {auth:{persistSession:true, autoRefreshToken:true, detectSessionInUrl:true}});
+    this.sb.auth.onAuthStateChange(ev => { if (ev === "SIGNED_OUT") { this.user = null; showLogin(); } });
+    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && this.user) this.loadAll(); });
+    setSync("", "Conectando…");
+    const { data } = await this.sb.auth.getSession();
+    if (!data || !data.session) { hideIntro(); setSync("", "Entre para ver os dados"); showLogin(); return; }
+    this.user = data.session.user; await this.loadAll(); markReady();
+  },
+  async loadAll() {
+    const rows = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await this.sb.from("docs").select("coll,id,data").range(from, from + 999);
+      if (error) { setSync("err", "Erro ao carregar"); toast("Não deu pra carregar os dados. Confere a conexão e tenta de novo.", true); return; }
+      rows.push(...data); if (data.length < 1000) break;
+    }
+    const by = {accounts:[], products:[], sales:[]}; let settings = null;
+    for (const r of rows) { if (r.coll === "settings") { if (r.id === "main") settings = r.data; } else if (by[r.coll]) by[r.coll].push({...r.data, id:r.id}); }
+    S.accounts = by.accounts; S.products = by.products; S.sales = by.sales; S.settings = {...DEFAULTS, ...(settings || {})};
+    setSync("ok", "Sincronizado"); schedule();
+  },
+  async sbUpsert(coll, id, data) {
+    const { error } = await this.sb.from("docs").upsert({coll, id, data, updated_at:new Date().toISOString()}, {onConflict:"owner,coll,id"});
+    if (error) throw error;
+  },
+  saveLocal() { if (this.mode !== "local") return; ls.set(LKEY, {accounts:S.accounts, products:S.products, sales:S.sales, settings:S.settings}); },
   subscribe() {
     setSync("", "Carregando…");
     const slow = setTimeout(() => { if (!S.ready) { setSync("err", "Sem conexão"); markReady(); } }, 10000);
@@ -676,17 +704,20 @@ const Store = {
   async put(coll, obj) {
     const clean = JSON.parse(JSON.stringify(obj));
     if (this.mode === "db") { await this.db.collection(coll).doc(clean.id).set(clean); return; }
+    if (this.mode === "supabase") await this.sbUpsert(coll, clean.id, clean);
     const arr = S[coll]; const i = arr.findIndex(x => x.id === clean.id);
     if (i >= 0) arr[i] = clean; else arr.push(clean);
     this.saveLocal(); schedule();
   },
   async remove(coll, id) {
     if (this.mode === "db") { await this.db.collection(coll).doc(id).delete(); return; }
+    if (this.mode === "supabase") { const { error } = await this.sb.from("docs").delete().match({coll, id}); if (error) throw error; }
     S[coll] = S[coll].filter(x => x.id !== id); this.saveLocal(); schedule();
   },
   async saveSettings(patch) {
     const next = {...S.settings, ...patch};
     if (this.mode === "db") { await this.db.doc("settings/main").set(next); return; }
+    if (this.mode === "supabase") await this.sbUpsert("settings", "main", next);
     S.settings = next; this.saveLocal(); schedule();
   },
 };
@@ -1255,7 +1286,7 @@ function viewTools() {
           <p class="hint">Baixe uma cópia completa dos dados, ou a planilha de vendas para abrir no Excel.</p>
           <div class="link-row"><button class="btn" data-act="export-json">${ic("down")}Backup completo</button><button class="btn" data-act="export-csv">${ic("down")}Vendas em CSV</button></div>
           <label class="btn ghost" style="justify-content:flex-start;width:max-content" for="importFile">${ic("up")}Restaurar backup<input type="file" id="importFile" accept=".json,application/json" hidden></label>
-          <p class="hint">${Store.mode === "db" ? "Os dados ficam salvos com o painel e aparecem em qualquer dispositivo onde você abrir este link." : "Nesta versão os dados ficam salvos só neste navegador. Para trazer o que já está no painel do Claude, baixe o backup completo lá e use “Restaurar backup” aqui."}</p>
+          <p class="hint">${Store.mode === "supabase" ? "Os dados ficam no seu banco Supabase e aparecem em qualquer aparelho em que você entrar com o seu e-mail." : Store.mode === "db" ? "Os dados ficam salvos com o painel e aparecem em qualquer dispositivo onde você abrir este link." : "Nesta versão os dados ficam salvos só neste navegador. Para trazer o que já está no painel do Claude, baixe o backup completo lá e use “Restaurar backup” aqui."}</p>
         </div>
       </section>
     </div>
@@ -1496,11 +1527,54 @@ function accountForm(acc) {
   f.addEventListener("submit", async e => { e.preventDefault(); if (!fv(f, "email")) { toast("Informe o e-mail da conta.", true); f.email.focus(); return; } const obj = {...a, email:fv(f, "email"), store:fv(f, "store"), status:f.status.value, createdAt:fv(f, "createdAt"), notes:fv(f, "notes"), updatedAt:TODAY()}; if (await safe(() => Store.put("accounts", obj), isNew ? "Conta adicionada" : "Conta atualizada")) closeDrawer(); });
 }
 
+/* ---- login (Supabase) ---- */
+function showLogin() {
+  if ($("#login")) return;
+  closeDrawer();
+  const w = document.createElement("div"); w.id = "login"; w.className = "intro";
+  w.innerHTML = `<div class="intro-inner"><div class="wcard" style="text-align:left;padding:20px">
+    <div class="w-top"><span class="w-brand">${esc(S.settings.store || "ZAVORA")}</span></div>
+    <h2 style="font-size:20px;margin-top:16px">Entra aí, chefe</h2>
+    <p class="hint" style="margin-top:4px">Os dados ficam no seu banco. Só quem tem a sua senha enxerga.</p>
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:12px;margin-top:20px" novalidate>
+      <div class="field"><label for="lgEmail">E-mail</label><input class="input" id="lgEmail" type="email" autocomplete="email" required></div>
+      <div class="field"><label for="lgPass">Senha</label><input class="input" id="lgPass" type="password" autocomplete="current-password" minlength="8" required></div>
+      <p class="hint" id="lgMsg" role="status" aria-live="polite"></p>
+      <div class="link-row"><button class="btn primary" type="submit">Entrar</button><button class="btn" type="button" id="lgUp">Criar conta</button></div>
+    </form></div></div>`;
+  document.body.appendChild(w);
+  const msg = t => { $("#lgMsg").textContent = t; };
+  const creds = () => ({email:$("#lgEmail").value.trim(), password:$("#lgPass").value});
+  $("#loginForm").addEventListener("submit", async e => {
+    e.preventDefault(); const c = creds();
+    if (!c.email || c.password.length < 8) { msg("Informe o e-mail e a senha (mínimo de 8 caracteres)."); return; }
+    msg("Entrando…");
+    const { error } = await Store.sb.auth.signInWithPassword(c);
+    if (error) { msg(/confirm/i.test(error.message) ? "Confirma o e-mail primeiro: o link chegou na sua caixa de entrada." : "E-mail ou senha não batem. Tenta de novo."); return; }
+    await afterLogin();
+  });
+  $("#lgUp").addEventListener("click", async () => {
+    const c = creds();
+    if (!c.email || c.password.length < 8) { msg("Para criar a conta, informe o e-mail e uma senha de pelo menos 8 caracteres."); return; }
+    msg("Criando a conta…");
+    const { data, error } = await Store.sb.auth.signUp({...c, options:{emailRedirectTo:location.origin + location.pathname}});
+    if (error) { msg("Não deu pra criar a conta: " + error.message); return; }
+    if (data && data.session) await afterLogin(); else msg("Conta criada. Abre o link que chegou no seu e-mail para confirmar e depois entra aqui.");
+  });
+  setTimeout(() => { const f = $("#lgEmail"); if (f) f.focus(); }, 60);
+}
+async function afterLogin() {
+  const { data } = await Store.sb.auth.getSession(); Store.user = data && data.session ? data.session.user : null;
+  const l = $("#login"); if (l) l.remove();
+  await Store.loadAll(); markReady(); showIntro();
+}
+async function logout() { if (Store.mode !== "supabase") return; await Store.sb.auth.signOut(); location.reload(); }
+
 /* ---- mobile menu ---- */
 function openMenu() {
   const oc = openCount(); const nSup = S.products.reduce((a, p) => a + (p.suppliers || []).length, 0);
   const row = (act, id, icon, label, small) => `<button data-act="${act}"${id ? ` data-id="${id}"` : ""}>${ic(icon)}<span>${esc(label)}</span>${small ? `<small>${esc(small)}</small>` : ""}</button>`;
-  openDrawer("Menu", `<div class="menu-list">${row("nav", "fornecedores", "truck", "Fornecedores", String(nSup))}${row("nav", "ferramentas", "tools", "Simulador e ajustes")}${row("queue", "", "bell", "Fila de compra", oc ? String(oc) : "")}<hr>${row("profile", "", "users", "Perfil e logo da loja")}${row("palette", "", "search", "Buscar")}${row("privacy", "", UI.privacy ? "eyeoff" : "eye", UI.privacy ? "Mostrar valores" : "Ocultar valores")}${row("theme", "", isDark() ? "sun" : "moon", isDark() ? "Tema claro" : "Tema escuro")}<hr>${row("intro", "", "home", "Ver card de abertura")}</div>`, "");
+  openDrawer("Menu", `<div class="menu-list">${row("nav", "fornecedores", "truck", "Fornecedores", String(nSup))}${row("nav", "ferramentas", "tools", "Simulador e ajustes")}${row("queue", "", "bell", "Fila de compra", oc ? String(oc) : "")}<hr>${row("profile", "", "users", "Perfil e logo da loja")}${row("palette", "", "search", "Buscar")}${row("privacy", "", UI.privacy ? "eyeoff" : "eye", UI.privacy ? "Mostrar valores" : "Ocultar valores")}${row("theme", "", isDark() ? "sun" : "moon", isDark() ? "Tema claro" : "Tema escuro")}<hr>${row("intro", "", "home", "Ver card de abertura")}${Store.mode === "supabase" ? `<hr>${row("logout", "", "lock", "Sair da conta")}` : ""}</div>`, "");
 }
 
 /* ---- profile ---- */
@@ -1537,7 +1611,7 @@ function profileForm() {
   <div class="prof" id="pfLZone"><span class="av sq" id="pfL" style="width:76px;height:76px"></span>
     <div class="prof-act"><div class="link-row"><label class="btn sm" for="pfLFile">${ic("up")}Enviar logo<input type="file" id="pfLFile" accept="image/png,image/jpeg,image/webp" hidden></label><button type="button" class="btn sm ghost" id="pfLRm">Remover</button></div><p class="hint">PNG com fundo transparente fica melhor. Aparece no topo do painel e no card de abertura.</p></div></div>
   <div class="field"><label for="pfStore">Nome da loja</label><input class="input" id="pfStore" value="${esc(s.store)}" maxlength="30"></div>`;
-  const foot = `<span class="grow"></span><button class="btn" data-act="close-drawer">Cancelar</button><button class="btn primary" id="pfSave">Salvar perfil</button>`;
+  const foot = `${Store.mode === "supabase" ? `<button class="btn ghost" data-act="logout">${ic("lock")}Sair da conta</button>` : ""}<span class="grow"></span><button class="btn" data-act="close-drawer">Cancelar</button><button class="btn primary" id="pfSave">Salvar perfil</button>`;
   openDrawer("Perfil", body, foot);
   const paint = () => {
     $("#pfU").innerHTML = up ? `<img src="${up}" alt="Sua foto">` : genAvatar("user:" + ($("#pfName").value.trim() || "João"));
@@ -1636,6 +1710,7 @@ document.addEventListener("click", async e => {
     case "nav": go(id); break;
     case "intro": showIntro(); break;
     case "menu": openMenu(); break;
+    case "logout": logout(); break;
     case "profile": profileForm(); break;
     case "queue": go("visao"); setTimeout(() => { const f = $("#fila"); if (f) f.scrollIntoView({behavior:"smooth", block:"start"}); }, 60); break;
     case "period": UI.period = id; ls.set("zv.period", id); animateCharts = true; render(); break;
@@ -1686,6 +1761,7 @@ window.addEventListener("hashchange", () => { const h = location.hash.slice(1); 
 
 /* ================= INTRO ================= */
 let showIntro = () => {};
+let hideIntro = () => {};
 function runIntro() {
   const intro = $("#intro"); const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   let left = false, rafV, first = true;
@@ -1717,6 +1793,7 @@ function runIntro() {
     $("#introTag").innerHTML = `${vb.main}${vb.sub ? `<small>${esc(vb.sub)}</small>` : ""}<em>${esc(vb.motto)}</em>`;
     first = false;
   };
+  hideIntro = () => { if (left) return; left = true; cancelAnimationFrame(rafV); document.removeEventListener("keydown", key, true); intro.hidden = true; };
   showIntro = () => {
     if (!left) return; left = false; closeDrawer();
     intro.classList.remove("leaving"); intro.hidden = false;
